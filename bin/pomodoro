@@ -1,0 +1,224 @@
+#!/bin/bash
+# Pomodoro timer backend. State lives on disk, so it survives shell/monitor
+# reloads (e.g. a display-scale change) that would wipe an in-memory timer.
+set -euo pipefail
+
+STATE_DIR="$HOME/.local/state/pomodoro"
+STATE_FILE="$STATE_DIR/state.json"
+STATE_LOCK="$STATE_DIR/state.lock"
+CONFIG_FILE="$HOME/.config/pomodoro/config"
+SOUND_DIR="/usr/share/sounds/freedesktop/stereo"
+
+mkdir -p "$STATE_DIR"
+
+WORK_MIN=25
+SHORT_MIN=5
+LONG_MIN=15
+INTERVAL=4
+
+# shellcheck disable=SC1090
+[[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
+
+WORK_SEC=$((WORK_MIN * 60))
+SHORT_SEC=$((SHORT_MIN * 60))
+LONG_SEC=$((LONG_MIN * 60))
+
+[[ -f "$STATE_FILE" ]] || printf '{"phase":"work","running":false,"remaining":%d,"endEpoch":0,"completed":0}' "$WORK_SEC" > "$STATE_FILE"
+
+read_state() {
+  PHASE=$(jq -r '.phase' "$STATE_FILE")
+  RUNNING=$(jq -r '.running' "$STATE_FILE")
+  REMAINING=$(jq -r '.remaining' "$STATE_FILE")
+  END_EPOCH=$(jq -r '.endEpoch' "$STATE_FILE")
+  COMPLETED=$(jq -r '.completed' "$STATE_FILE")
+}
+
+write_state() {
+  local tmp="$STATE_FILE.tmp.$$"
+  jq -n --arg phase "$PHASE" --argjson running "$RUNNING" \
+    --argjson remaining "$REMAINING" --argjson endEpoch "$END_EPOCH" \
+    --argjson completed "$COMPLETED" \
+    '{phase:$phase,running:$running,remaining:$remaining,endEpoch:$endEpoch,completed:$completed}' \
+    > "$tmp"
+  mv -f "$tmp" "$STATE_FILE"
+}
+
+# Runs one action function while holding the state lock, after a fresh
+# read_state — serializes against the 1s bar poller and other invocations
+# so concurrent reads/writes never interleave (which previously could
+# truncate state.json if two processes wrote at once).
+with_state_lock() {
+  local fn="$1"
+  exec 200>"$STATE_LOCK"
+  flock 200
+  read_state
+  "$fn"
+  exec 200>&-
+}
+
+phase_duration() {
+  case "$1" in
+    work) echo "$WORK_SEC" ;;
+    short) echo "$SHORT_SEC" ;;
+    long) echo "$LONG_SEC" ;;
+  esac
+}
+
+phase_label() {
+  case "$1" in
+    work) echo "Focus" ;;
+    short) echo "Short Break" ;;
+    long) echo "Long Break" ;;
+  esac
+}
+
+chime() {
+  (paplay --volume="$2" "$SOUND_DIR/$1" >/dev/null 2>&1 &) || true
+}
+
+notify() {
+  notify-send -a Pomodoro "$1" "$2" >/dev/null 2>&1 || true
+}
+
+advance_phase() {
+  if [[ "$PHASE" == "work" ]]; then
+    COMPLETED=$((COMPLETED + 1))
+    if (( COMPLETED % INTERVAL == 0 )); then PHASE="long"; else PHASE="short"; fi
+    notify "$(phase_label "$PHASE")" "Nice work — take a break."
+    chime complete.oga 42000
+  else
+    PHASE="work"
+    notify "$(phase_label "$PHASE")" "Break's over — back to it."
+    chime bell.oga 42000
+  fi
+  REMAINING=$(phase_duration "$PHASE")
+  if [[ "$RUNNING" == "true" ]]; then
+    END_EPOCH=$(( $(date +%s) + REMAINING ))
+  fi
+}
+
+do_start() {
+  if [[ "$RUNNING" != "true" ]]; then
+    RUNNING=true
+    END_EPOCH=$(( $(date +%s) + REMAINING ))
+    chime audio-volume-change.oga 26000
+    write_state
+  fi
+}
+
+do_pause() {
+  if [[ "$RUNNING" == "true" ]]; then
+    local now
+    now=$(date +%s)
+    REMAINING=$(( END_EPOCH - now ))
+    (( REMAINING < 0 )) && REMAINING=0
+    RUNNING=false
+    chime audio-volume-change.oga 26000
+    write_state
+  fi
+}
+
+do_toggle() {
+  if [[ "$RUNNING" == "true" ]]; then do_pause; else do_start; fi
+}
+
+do_reset() {
+  PHASE=work
+  RUNNING=false
+  REMAINING=$WORK_SEC
+  COMPLETED=0
+  END_EPOCH=0
+  chime bell.oga 30000
+  write_state
+}
+
+do_skip() {
+  advance_phase
+  write_state
+}
+
+# One physical keybinding drives everything: single/double/triple press of
+# the same shortcut within a short window means toggle/reset/skip. Each
+# press spawns a fresh script invocation, so the "which press was last"
+# question is settled via a small click-state file guarded by flock.
+do_key_press() {
+  local lockfile="$STATE_DIR/click.lock"
+  local clickfile="$STATE_DIR/click.json"
+  local threshold_ms=450
+  local now last_epoch count
+
+  exec 9>"$lockfile"
+  flock 9
+  now=$(date +%s%3N)
+  if [[ -f "$clickfile" ]]; then
+    last_epoch=$(jq -r '.epoch // 0' "$clickfile")
+    count=$(jq -r '.count // 0' "$clickfile")
+  else
+    last_epoch=0
+    count=0
+  fi
+  if (( now - last_epoch < threshold_ms )); then
+    count=$((count + 1))
+  else
+    count=1
+  fi
+  printf '{"count":%d,"epoch":%d}' "$count" "$now" > "$clickfile"
+  flock -u 9
+  exec 9>&-
+
+  (
+    sleep 0.45
+    exec 8>"$lockfile"
+    flock 8
+    local cur_epoch cur_count
+    cur_epoch=$(jq -r '.epoch // 0' "$clickfile" 2>/dev/null || echo 0)
+    cur_count=$(jq -r '.count // 0' "$clickfile" 2>/dev/null || echo 0)
+    flock -u 8
+    # Only the invocation whose press turned out to be the last one in the
+    # burst (epoch still matches what it wrote) actually acts.
+    if [[ "$cur_epoch" == "$now" ]]; then
+      case "$cur_count" in
+        1) with_state_lock do_toggle ;;
+        2) with_state_lock do_reset ;;
+        3) with_state_lock do_skip ;;
+      esac
+    fi
+  ) &
+  disown 2>/dev/null || true
+}
+
+do_status() {
+  if [[ "$RUNNING" == "true" ]]; then
+    local now guard=0
+    now=$(date +%s)
+    REMAINING=$(( END_EPOCH - now ))
+    while (( REMAINING <= 0 && guard < 100 )); do
+      advance_phase
+      now=$(date +%s)
+      REMAINING=$(( END_EPOCH - now ))
+      guard=$((guard + 1))
+    done
+  fi
+  write_state
+
+  local mm ss timestr
+  mm=$((REMAINING / 60))
+  ss=$((REMAINING % 60))
+  timestr=$(printf "%02d:%02d" "$mm" "$ss")
+  jq -nc --arg phase "$PHASE" --arg label "$(phase_label "$PHASE")" \
+    --argjson running "$RUNNING" --argjson completed "$COMPLETED" --arg time "$timestr" \
+    '{phase:$phase, label:$label, running:$running, completed:$completed, time:$time}'
+}
+
+cmd="${1:-status}"
+
+case "$cmd" in
+  start) with_state_lock do_start ;;
+  pause) with_state_lock do_pause ;;
+  toggle) with_state_lock do_toggle ;;
+  reset) with_state_lock do_reset ;;
+  skip) with_state_lock do_skip ;;
+  status) with_state_lock do_status ;;
+  key-press) do_key_press ;;
+  *) echo "usage: pomodoro {start|pause|toggle|reset|skip|status|key-press}" >&2; exit 1 ;;
+esac

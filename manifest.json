@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "ruslanlomaka.pomodoro",
+  "name": "Pomodoro",
+  "version": "1.0.0",
+  "author": "RuslanLomaka",
+  "description": "Minimal Pomodoro timer bar widget. State lives on disk so it survives shell reloads; controlled entirely by one keyboard shortcut (press count decides the action).",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Pomodoro",
+    "description": "Time readout only. SUPER+SHIFT+T: 1x start/pause, 2x reset, 3x skip.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
